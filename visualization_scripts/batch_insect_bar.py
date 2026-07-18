@@ -1,29 +1,17 @@
 import subprocess
 import os
+import sys
 import time
 
-script_path = r"C:\Users\andre\Documents\GitHub\Mothbox_DataVisualization\visualization_scripts\insect_bar.py"
+# insect_bar.py lives in the same folder as this batch script
+script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "insect_bar.py")
 
 # ── Folders to process ────────────────────────────────────────────────────────
 # Each entry is the path to a folder of rembg-processed insect images.
 input_paths = [
-    r"F:\Deployments\Panama\Hoya_119m_bothDeer_2025-01-26\2025-01-27\patches\rembg",
-    r"F:\Deployments\Panama\Hoya_163m_unrulyArao_2025-01-26\2025-01-27\patches\rembg",
-    r"F:\Deployments\Panama\Hoya_168m_doubleParina_2025-01-26\2025-01-27\patches\rembg",
-    r"F:\Deployments\Panama\Hoya_277m_adeptTurca_2025-01-26\2025-01-27\patches\rembg",
-    r"F:\Deployments\Panama\Hoya_408m_calmoBarbo_2025-01-26\2025-01-27\patches\rembg",
-    r"F:\Deployments\Panama\Hoya_310m_flatHapuku_2025-01-26\2025-01-27\patches\rembg",
-    r"F:\Deployments\Panama\Hoya_505m_prizeCrab_2025-01-26\2025-01-27\patches\rembg",
-    r"F:\Deployments\Panama\Hoya_606m_grisMejua_2025-01-26\2025-01-27\patches\rembg",
-    r"F:\Deployments\Panama\Hoya_714m_remoteAhulla_2025-01-26\2025-01-27\patches\rembg",
-    r"F:\Deployments\Panama\Hoya_812m_liftAlce_2025-01-26\2025-01-27\patches\rembg",
-    r"F:\Deployments\Panama\Hoya_916m_layerMomoto_2025-01-26\2025-01-27\patches\rembg",
-    r"F:\Deployments\Panama\Hoya_1004m_accionSauro_2025-01-26\2025-01-27\patches\rembg",
-    r"F:\Deployments\Panama\Hoya_1300m_alertTollo_2025-01-26\2025-01-27\patches\rembg",
-    r"F:\Deployments\Panama\Hoya_1110m_cuervoCinife_2025-01-26\2025-01-27\patches\rembg",
-    r"F:\Deployments\Panama\Hoya_1416m_fondoGorila_2025-01-27\2025-01-27\patches\rembg",
-    r"F:\Deployments\Panama\Hoya_1508m_waveUrta_2025-01-27\2025-01-27\patches\rembg",
-    r"F:\Deployments\Panama\Hoya_1534m_wingedHapuku_2025-01-27\2025-01-27\patches\rembg",
+    r"/Users/automeris/Desktop/MPViz/13",
+    r"/Users/automeris/Desktop/MPViz/14",
+    r"/Users/automeris/Desktop/MPViz/15"
 ]
 
 # ── Shared insect_bar.py settings (passed as CLI args) ────────────────────────
@@ -60,7 +48,7 @@ for i, input_path in enumerate(input_paths, start=1):
     t0 = time.time()
     try:
         subprocess.run(
-            ["python", script_path, "--input", input_path] + BAR_ARGS,
+            [sys.executable, script_path, "--input", input_path] + BAR_ARGS,
             check=True
         )
         elapsed = time.time() - t0

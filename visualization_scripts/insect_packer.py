@@ -40,7 +40,7 @@ except ImportError:
 # ─────────────────────────────────────────────
 # INPUT FOLDER  ← set this to your insects directory
 # ─────────────────────────────────────────────
-INPUT_FOLDER = r"C:\Users\andre\Desktop\Clear_Camilo_Bugs_BCI_Amour_Rainy_2025\rembg"
+INPUT_FOLDER = r"/Users/automeris/Desktop/MPViz/13"
 
 # ─────────────────────────────────────────────
 # Configuration defaults
