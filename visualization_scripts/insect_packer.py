@@ -40,7 +40,7 @@ except ImportError:
 # ─────────────────────────────────────────────
 # INPUT FOLDER  ← set this to your insects directory
 # ─────────────────────────────────────────────
-INPUT_FOLDER = r"/Users/automeris/Desktop/MPViz/13"
+INPUT_FOLDER = r"/Users/automeris/Desktop/MPViz/15"
 
 # ─────────────────────────────────────────────
 # Configuration defaults
