@@ -58,13 +58,14 @@ import random
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from collections import Counter
 
 import numpy as np
 from PIL import Image
-from scipy.ndimage import binary_dilation
+from scipy.ndimage import binary_dilation, laplace
 
 try:
     import gradio as gr
@@ -78,6 +79,12 @@ JSON_SUFFIXES   = ("_botdetection.json", "_humandetection.json")
 NOBG_SUFFIX     = "_nobg.png"
 TAXON_RANKS     = ["kingdom", "phylum", "class", "order", "family", "genus", "species"]
 UI_TAXON_RANKS  = ["order", "family", "genus", "species"]
+
+# Radial/shape packing knobs (candidate spiral). Tuned for a balance of packing
+# density and speed; the O(1) centre pre-check keeps a large candidate list cheap.
+_CAND_CAP       = 60_000    # max candidate positions on the spiral
+_CAND_WINDOW    = 1200      # how far the cursor may backtrack to fill gaps
+_CAND_MAX_PROBE = 8000      # max candidates probed before declaring "no fit"
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -94,6 +101,9 @@ class Patch:
     confidence: float = 0.0                   # confidence_ID (or detection score)
     taxa:       dict = field(default_factory=dict)   # rank -> name (may be missing/None)
     _size:      int | None = None             # cached header pixel area (w*h)
+    _opaque:    int | None = None             # cached opaque-pixel count (decodes alpha)
+    _focus:     float | None = None           # cached focus score (variance of Laplacian)
+    _q_key:     bool | None = None            # which prefer_nobg the quality scores are for
 
     @property
     def is_noise(self) -> bool:
@@ -128,6 +138,27 @@ class Patch:
             except Exception:
                 self._size = 0
         return self._size
+
+    def compute_quality(self, prefer_nobg: bool) -> None:
+        """Decode the image once and cache two quality scores:
+          * _opaque — number of non-transparent pixels (near-empty patches are low)
+          * _focus  — variance of the Laplacian over the opaque region; low means
+                      out-of-focus / a blurry smudge, high means crisp detail.
+        Cached per prefer_nobg, since the nobg and jpg differ."""
+        if self._focus is not None and self._q_key == prefer_nobg:
+            return
+        self._q_key = prefer_nobg
+        try:
+            im = Image.open(self.render_path(prefer_nobg)).convert("RGBA")
+            opaque = np.asarray(im.split()[3]) > ALPHA_THRESHOLD
+            self._opaque = int(opaque.sum())
+            if self._opaque < 10:
+                self._focus = 0.0
+            else:
+                gray = np.asarray(im.convert("L"), dtype=np.float32)
+                self._focus = float(laplace(gray)[opaque].var())
+        except Exception:
+            self._opaque, self._focus = 0, 0.0
 
 
 @dataclass
@@ -272,6 +303,40 @@ def pick_representatives(patches: list[Patch]) -> list[Patch]:
         elif ci not in best or p.confidence > best[ci].confidence:
             best[ci] = p
     return list(best.values()) + singletons
+
+
+def filter_quality(
+    patches: list[Patch],
+    prefer_nobg: bool,
+    *,
+    blur_drop_pct: float = 0.0,      # drop the blurriest N% (0 = keep all)
+    opacity_drop_pct: float = 0.0,   # drop the least-opaque N% (0 = keep all)
+    progress_cb=None,
+) -> list[Patch]:
+    """Drop out-of-focus smudges and near-empty patches. Both cutoffs are
+    percentiles of the current set, so they adapt to any dataset. Scores are
+    decoded once and cached on each Patch, so re-running with a different
+    percentage is instant."""
+    if blur_drop_pct <= 0 and opacity_drop_pct <= 0:
+        return patches
+
+    todo = [p for p in patches if p._focus is None or p._q_key != prefer_nobg]
+    done = 0
+    with ThreadPoolExecutor(max_workers=_workers()) as ex:      # decode is GIL-free
+        for _ in ex.map(lambda p: p.compute_quality(prefer_nobg), todo):
+            done += 1
+            if progress_cb and (done % 50 == 0 or done == len(todo)):
+                progress_cb(done / max(1, len(todo)),
+                            f"scoring quality {done:,}/{len(todo):,}")
+
+    keep = patches
+    if blur_drop_pct > 0 and keep:
+        thr = np.percentile([p._focus for p in keep], blur_drop_pct)
+        keep = [p for p in keep if p._focus >= thr]
+    if opacity_drop_pct > 0 and keep:
+        thr = np.percentile([p._opaque for p in keep], opacity_drop_pct)
+        keep = [p for p in keep if p._opaque >= thr]
+    return keep
 
 
 def order_patches(
@@ -626,14 +691,21 @@ def pack_canvas(items, width, height, scale, padding, bg, outline, outline_px,
     med = _median_min_dim(items, prefer_nobg, scale)
     step = max(3, med // 2)
     max_r = math.hypot(width, height)
-    while math.pi * (max_r / step) ** 2 > 250_000:   # cap candidate count
+    while math.pi * (max_r / step) ** 2 > _CAND_CAP:    # cap candidate count
         step += 1
     cand = _spiral_points(cx, cy, max_r, step)
+    if len(cand):     # keep only in-bounds candidates so occ[sy, sx] is always safe
+        inb = ((cand[:, 0] >= 0) & (cand[:, 0] < height)
+               & (cand[:, 1] >= 0) & (cand[:, 1] < width))
+        cand = cand[inb]
     if base_mask is not None and len(cand):
-        inside = base_mask[cand[:, 0].clip(0, height - 1), cand[:, 1].clip(0, width - 1)]
-        cand = cand[inside]
-    n_cand = len(cand)
-    window = max(2000, n_cand // 20)   # how far the cursor may backtrack for gaps
+        cand = cand[base_mask[cand[:, 0], cand[:, 1]]]
+    cand_y = cand[:, 0].astype(int).tolist()    # plain lists → fast Python-loop access
+    cand_x = cand[:, 1].astype(int).tolist()
+    n_cand = len(cand_y)
+    window = _CAND_WINDOW              # how far the cursor may backtrack for gaps
+    max_probe = _CAND_MAX_PROBE        # bound per-insect search so a full canvas
+                                       # rejects quickly instead of rescanning all
 
     state = {"cursor": 0}
 
@@ -647,12 +719,16 @@ def pack_canvas(items, width, height, scale, padding, bg, outline, outline_px,
             return False
         return True
 
-    def _place_at(i, img, mask, off_r, off_c, ro, co) -> bool:
-        ih, iw = mask.shape
-        sy, sx = cand[i]
-        row, col = int(sy) - ro, int(sx) - co
+    def _place_at(i, img, mask, ro, co, off_r, off_c) -> bool:
+        # O(1) reject first: if this candidate's centre pixel is already covered
+        # the insect can't be centred here — skip the expensive footprint check.
+        sy, sx = cand_y[i], cand_x[i]
+        if occ[sy, sx]:
+            return False
+        row, col = sy - ro, sx - co
         if not can_place(mask, row, col):
             return False
+        ih, iw = mask.shape
         occ[row:row + ih, col:col + iw] |= mask
         if outline:
             color = (rng.randint(30, 255), rng.randint(30, 255), rng.randint(30, 255))
@@ -667,12 +743,21 @@ def pack_canvas(items, width, height, scale, padding, bg, outline, outline_px,
         start = state["cursor"]
         # Scan forward from the cursor, then wrap around to the gaps behind it,
         # so an insect that doesn't fit ahead still fills a hole further in.
+        # Capped at max_probe candidates: on a full canvas the insect is rejected
+        # after a bounded search rather than rescanning every candidate.
+        probes = 0
         for i in range(start, n_cand):
-            if _place_at(i, img, mask, off_r, off_c, ro, co):
+            if _place_at(i, img, mask, ro, co, off_r, off_c):
                 return True
+            probes += 1
+            if probes >= max_probe:
+                return False
         for i in range(0, start):
-            if _place_at(i, img, mask, off_r, off_c, ro, co):
+            if _place_at(i, img, mask, ro, co, off_r, off_c):
                 return True
+            probes += 1
+            if probes >= max_probe:
+                return False
         return False
 
     stats = _run_pack(items, scale, padding, prefer_nobg, outline, outline_px, rng,
@@ -684,32 +769,64 @@ def pack_canvas(items, width, height, scale, padding, bg, outline, outline_px,
 
 # ── Shared packing loop (loads, masks, calls a placement fn) ──────────────────
 
+def _workers() -> int:
+    """Threads for image decoding. PIL releases the GIL while decoding, so this
+    scales well; cap at 8 to leave the machine responsive."""
+    return min(8, (os.cpu_count() or 4))
+
+
 def _run_pack(items, scale, padding, prefer_nobg, outline, outline_px, rng,
               place_fn, progress_cb, layout) -> dict:
-    placed = invalid = no_fit = nobg_used = 0
+    placed = invalid = no_fit = nobg_used = skipped = 0
     total = len(items)
+    # Fixed-size canvases (radial/shape) can genuinely fill up. Once we've had a
+    # long run of consecutive placement failures, the canvas is effectively full,
+    # so stop instead of grinding through the rest. Bar mode grows, so it never
+    # trips this.
+    consec_fail = 0
+    stop_after = max(100, total // 12) if layout != "bar" else total + 1
     t0 = time.time()
-    for idx, patch in enumerate(items):
-        path = patch.render_path(prefer_nobg)
-        if prefer_nobg and patch.has_nobg:
-            nobg_used += 1
-        img = load_image(path, scale)
+
+    # Decoding (esp. multi-megapixel patches) dominates, so load+mask images in a
+    # thread pool a batch ahead while placement stays single-threaded and in order
+    # (it mutates the shared canvas). Batching bounds how many decoded images are
+    # held in memory at once.
+    def load_one(patch):
+        img = load_image(patch.render_path(prefer_nobg), scale)
         if img is None:
-            invalid += 1
-        else:
-            mask, off_r, off_c = get_mask(img, padding)
-            if not mask.any():
-                invalid += 1
-            elif place_fn(img, mask, off_r, off_c):
-                placed += 1
-            else:
-                no_fit += 1
-        if progress_cb and (idx % 25 == 0 or idx + 1 == total):
-            progress_cb((idx + 1) / total,
-                        f"{layout}: {idx + 1:,}/{total:,}  placed={placed:,}")
+            return patch, None, None, 0, 0
+        mask, off_r, off_c = get_mask(img, padding)
+        return patch, img, mask, off_r, off_c
+
+    BATCH = 128
+    idx = 0
+    stop = False
+    with ThreadPoolExecutor(max_workers=_workers()) as ex:
+        for bstart in range(0, total, BATCH):
+            for patch, img, mask, off_r, off_c in ex.map(load_one, items[bstart:bstart + BATCH]):
+                if prefer_nobg and patch.has_nobg:
+                    nobg_used += 1
+                if img is None or not mask.any():
+                    invalid += 1
+                elif place_fn(img, mask, off_r, off_c):
+                    placed += 1
+                    consec_fail = 0
+                else:
+                    no_fit += 1
+                    consec_fail += 1
+                idx += 1
+                if progress_cb and (idx % 25 == 0 or idx == total):
+                    progress_cb(idx / total,
+                                f"{layout}: {idx:,}/{total:,}  placed={placed:,}")
+                if consec_fail >= stop_after:
+                    skipped = total - idx      # canvas full — don't try the rest
+                    stop = True
+                    break
+            if stop:
+                break
     return {
         "placed": placed, "invalid": invalid, "no_fit": no_fit,
-        "nobg_used": nobg_used, "seconds": time.time() - t0,
+        "nobg_used": nobg_used, "skipped": skipped, "seconds": time.time() - t0,
     }
 
 
@@ -729,6 +846,8 @@ def render(
     large_first: bool = True,
     prefer_nobg: bool = True,
     require_nobg: bool = False,
+    blur_drop_pct: float = 0.0,
+    opacity_drop_pct: float = 0.0,
     limit: int = 0,
     # geometry / style
     width: int = 2000,
@@ -753,6 +872,15 @@ def render(
     )
     if limit and limit > 0:
         ordered = ordered[:limit]
+
+    # Quality filter runs on the (already limited) render set, so it only ever
+    # decodes the images actually being drawn — not the whole dataset.
+    n_pre = len(ordered)
+    ordered = filter_quality(ordered, prefer_nobg,
+                             blur_drop_pct=blur_drop_pct,
+                             opacity_drop_pct=opacity_drop_pct,
+                             progress_cb=progress_cb)
+    n_filtered = n_pre - len(ordered)
     if not ordered:
         raise ValueError("No patches to render after filtering. Loosen the options.")
 
@@ -779,6 +907,7 @@ def render(
         raise ValueError(f"Unknown layout: {layout}")
 
     stats["count"] = len(ordered)
+    stats["filtered_out"] = n_filtered
     return canvas, stats, ordered
 
 
@@ -893,6 +1022,16 @@ def build_ui(initial_input: str = "") -> "gr.Blocks":
                 scale = gr.Slider(0.05, 1.0, value=0.2, step=0.05, label="Scale")
                 padding = gr.Slider(0, 12, value=2, step=1, label="Padding (px gap)")
                 outline = gr.Checkbox(False, label="Draw coloured silhouette outline")
+                gr.Markdown("**Quality filter** — 0 = keep everything")
+                blur_drop = gr.Slider(
+                    0, 60, value=0, step=5, label="Drop blurriest %",
+                    info="Removes out-of-focus smudges. Scores all images the "
+                         "first time, then re-renders are instant.",
+                )
+                opacity_drop = gr.Slider(
+                    0, 60, value=0, step=5, label="Drop least-opaque %",
+                    info="Removes near-empty patches (only a few solid pixels)",
+                )
 
             # ── Layout & canvas ──
             with gr.Column():
@@ -941,8 +1080,8 @@ def build_ui(initial_input: str = "") -> "gr.Blocks":
 
         def do_render(res, root, layout, sort_mode, taxon_rank, representative,
                       exclude_noise, large_first, limit, prefer_nobg, require_nobg,
-                      scale, padding, outline, width, height, background, base_mask,
-                      seed, progress=gr.Progress()):
+                      blur_drop, opacity_drop, scale, padding, outline, width, height,
+                      background, base_mask, seed, progress=gr.Progress()):
             if res is None:
                 res = scan_dataset(root)
                 if not res.patches:
@@ -953,7 +1092,8 @@ def build_ui(initial_input: str = "") -> "gr.Blocks":
                     layout=layout, sort_mode=sort_mode, taxon_rank=taxon_rank,
                     representative=representative, exclude_noise=exclude_noise,
                     large_first=large_first, prefer_nobg=prefer_nobg,
-                    require_nobg=require_nobg, limit=int(limit or 0),
+                    require_nobg=require_nobg, blur_drop_pct=float(blur_drop),
+                    opacity_drop_pct=float(opacity_drop), limit=int(limit or 0),
                     width=int(width), height=int(height), scale=float(scale),
                     padding=int(padding), background=background, outline=outline,
                     base_mask_path=base_mask, seed=int(seed),
@@ -975,17 +1115,22 @@ def build_ui(initial_input: str = "") -> "gr.Blocks":
                 preview_path = str(out_path.with_name(out_path.stem + "_preview.png"))
                 thumb.save(preview_path, "PNG")
 
+            filt = (f" · quality-filtered={stats['filtered_out']:,}"
+                    if stats.get("filtered_out") else "")
+            full = ("  \n⚠️ Canvas filled up — raise Width/Height, lower Scale, or "
+                    "lower the Limit to place more." if stats.get("skipped") else "")
             msg = (f"✅ **{stats['count']:,}** patches → **{W:,}×{H:,}px**  \n"
                    f"placed={stats['placed']:,} · couldn't-fit={stats['no_fit']:,} · "
-                   f"invalid={stats['invalid']:,} · nobg used={stats['nobg_used']:,}  \n"
+                   f"invalid={stats['invalid']:,} · nobg used={stats['nobg_used']:,}{filt}{full}  \n"
                    f"⏱ {stats['seconds']:.1f}s → `{out_path}`")
             return msg, preview_path, str(out_path)
 
         render_btn.click(
             do_render,
             [scan_state, root_state, layout, sort_mode, taxon_rank, representative,
-             exclude_noise, large_first, limit, prefer_nobg, require_nobg, scale,
-             padding, outline, width, height, background, base_mask, seed],
+             exclude_noise, large_first, limit, prefer_nobg, require_nobg,
+             blur_drop, opacity_drop, scale, padding, outline, width, height,
+             background, base_mask, seed],
             [result_md, preview, out_file],
         )
 
@@ -1008,6 +1153,10 @@ def main():
     ap.add_argument("--exclude-noise", action="store_true")
     ap.add_argument("--no-nobg", action="store_true", help="Do not prefer _nobg.png.")
     ap.add_argument("--require-nobg", action="store_true")
+    ap.add_argument("--blur-drop", type=float, default=0.0,
+                    help="Drop the blurriest N%% of patches (out-of-focus smudges).")
+    ap.add_argument("--opacity-drop", type=float, default=0.0,
+                    help="Drop the least-opaque N%% of patches (near-empty).")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--width", type=int, default=2000)
     ap.add_argument("--height", type=int, default=6000)
@@ -1041,6 +1190,7 @@ def main():
         layout=args.layout, sort_mode=args.sort, taxon_rank=args.taxon_rank,
         representative=args.representative, exclude_noise=args.exclude_noise,
         large_first=True, prefer_nobg=not args.no_nobg, require_nobg=args.require_nobg,
+        blur_drop_pct=args.blur_drop, opacity_drop_pct=args.opacity_drop,
         limit=args.limit, width=args.width, height=args.height, scale=args.scale,
         padding=args.padding, background=args.background, outline=args.outline,
         base_mask_path=args.base_mask, seed=args.seed, progress_cb=cli_progress,
