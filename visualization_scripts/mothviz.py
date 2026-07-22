@@ -59,6 +59,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from itertools import chain
 from dataclasses import dataclass, field
 from pathlib import Path
 from collections import Counter
@@ -82,9 +83,9 @@ UI_TAXON_RANKS  = ["order", "family", "genus", "species"]
 
 # Radial/shape packing knobs (candidate spiral). Tuned for a balance of packing
 # density and speed; the O(1) centre pre-check keeps a large candidate list cheap.
-_CAND_CAP       = 60_000    # max candidate positions on the spiral
-_CAND_WINDOW    = 1200      # how far the cursor may backtrack to fill gaps
-_CAND_MAX_PROBE = 8000      # max candidates probed before declaring "no fit"
+_CAND_CAP       = 200_000   # max candidate positions on the spiral
+_CAND_WINDOW    = 1500      # how far the cursor may backtrack to fill gaps
+_CAND_MAX_PROBE = 6000      # max expensive footprint checks before "no fit"
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -477,18 +478,35 @@ def draw_outline(canvas: np.ndarray, mask: np.ndarray, row: int, col: int,
 
 
 def parse_bg(bg) -> tuple | None:
-    """Accept None / 'transparent' / 'white' / 'black' / 'r,g,b' / (r,g,b)."""
+    """Resolve a background spec to an (r,g,b) tuple, or None for transparent.
+    Accepts: None / 'transparent' / 'white' / 'black' / 'r,g,b' / (r,g,b) /
+    '#rrggbb' / '#rgb' / 'rgb(r,g,b)' / 'rgba(r,g,b,a)' (as from a colour picker)."""
     if bg is None:
         return None
     if isinstance(bg, (tuple, list)):
         return tuple(int(x) for x in bg[:3])
     s = str(bg).strip().lower()
-    if s in ("", "none", "transparent"):
+    if s in ("", "none", "transparent", "custom color"):
         return None
     if s == "white":
         return (255, 255, 255)
     if s == "black":
         return (0, 0, 0)
+    if s.startswith("#"):
+        h = s[1:]
+        if len(h) == 3:
+            h = "".join(c * 2 for c in h)
+        if len(h) >= 6:
+            try:
+                return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+            except ValueError:
+                return None
+    if s.startswith("rgb"):
+        nums = s[s.find("(") + 1:s.find(")")].split(",")
+        try:
+            return tuple(int(round(float(x))) for x in nums[:3])
+        except ValueError:
+            return None
     try:
         return tuple(int(x) for x in s.split(","))
     except Exception:
@@ -708,6 +726,10 @@ def pack_canvas(items, width, height, scale, padding, bg, outline, outline_px,
                                        # rejects quickly instead of rescanning all
 
     state = {"cursor": 0}
+    # Once a candidate's centre pixel is covered it can never host another insect
+    # (occupancy only grows), so mark it permanently dead and skip it in O(1)
+    # thereafter — this keeps even a fine candidate grid fast on a full canvas.
+    dead = bytearray(n_cand)
 
     def can_place(mask, row, col) -> bool:
         ih, iw = mask.shape
@@ -719,41 +741,31 @@ def pack_canvas(items, width, height, scale, padding, bg, outline, outline_px,
             return False
         return True
 
-    def _place_at(i, img, mask, ro, co, off_r, off_c) -> bool:
-        # O(1) reject first: if this candidate's centre pixel is already covered
-        # the insect can't be centred here — skip the expensive footprint check.
-        sy, sx = cand_y[i], cand_x[i]
-        if occ[sy, sx]:
-            return False
-        row, col = sy - ro, sx - co
-        if not can_place(mask, row, col):
-            return False
-        ih, iw = mask.shape
-        occ[row:row + ih, col:col + iw] |= mask
-        if outline:
-            color = (rng.randint(30, 255), rng.randint(30, 255), rng.randint(30, 255))
-            draw_outline(canvas, mask, row, col, outline_px, color)
-        place_image(canvas, img, row, col, off_r, off_c)
-        state["cursor"] = max(0, i - window)   # bias next insect to backfill gaps
-        return True
-
     def try_place(img, mask, off_r, off_c) -> bool:
         ih, iw = mask.shape
         ro, co = ih // 2, iw // 2
         start = state["cursor"]
-        # Scan forward from the cursor, then wrap around to the gaps behind it,
-        # so an insect that doesn't fit ahead still fills a hole further in.
-        # Capped at max_probe candidates: on a full canvas the insect is rejected
-        # after a bounded search rather than rescanning every candidate.
+        # Scan forward from the cursor, then wrap around to the gaps behind it, so
+        # an insect that doesn't fit ahead still fills a hole further in. Dead
+        # candidates (centre already covered) are skipped inline in O(1) with no
+        # function call; max_probe bounds only the *expensive* footprint checks,
+        # so a full canvas is rejected quickly without rescanning everything.
         probes = 0
-        for i in range(start, n_cand):
-            if _place_at(i, img, mask, ro, co, off_r, off_c):
-                return True
-            probes += 1
-            if probes >= max_probe:
-                return False
-        for i in range(0, start):
-            if _place_at(i, img, mask, ro, co, off_r, off_c):
+        for i in chain(range(start, n_cand), range(0, start)):
+            if dead[i]:
+                continue
+            sy, sx = cand_y[i], cand_x[i]
+            if occ[sy, sx]:            # centre covered → retire this candidate
+                dead[i] = 1
+                continue
+            row, col = sy - ro, sx - co
+            if can_place(mask, row, col):
+                occ[row:row + ih, col:col + iw] |= mask
+                if outline:
+                    color = (rng.randint(30, 255), rng.randint(30, 255), rng.randint(30, 255))
+                    draw_outline(canvas, mask, row, col, outline_px, color)
+                place_image(canvas, img, row, col, off_r, off_c)
+                state["cursor"] = max(0, i - window)   # bias next insect to backfill
                 return True
             probes += 1
             if probes >= max_probe:
@@ -851,7 +863,6 @@ def render(
     limit: int = 0,
     # geometry / style
     width: int = 2000,
-    height: int = 6000,
     scale: float = 0.2,
     padding: int = 2,
     background: str = "transparent",
@@ -891,7 +902,8 @@ def render(
         canvas, stats = pack_bar(ordered, width, scale, padding, bg, outline,
                                  outline_px, prefer_nobg, seed, progress_cb)
     elif layout == "radial":
-        canvas, stats = pack_canvas(ordered, width, height, scale, padding, bg,
+        # Radial is always square, sized by width.
+        canvas, stats = pack_canvas(ordered, width, width, scale, padding, bg,
                                     outline, outline_px, prefer_nobg, seed,
                                     base_mask=None,
                                     progress_cb=progress_cb, layout="radial")
@@ -1012,12 +1024,14 @@ def build_ui(initial_input: str = "") -> "gr.Blocks":
             # ── Images ──
             with gr.Column():
                 gr.Markdown("### Patch images")
-                prefer_nobg = gr.Checkbox(
-                    True, label="Prefer transparent _nobg.png when available",
-                    info="Gives clean interlocking silhouettes; jpgs pack as rectangles",
-                )
-                require_nobg = gr.Checkbox(
-                    False, label="Require _nobg.png (skip patches without one)",
+                nobg_mode = gr.Radio(
+                    ["Prefer transparent (fall back to jpg)",
+                     "Only transparent (nobg)",
+                     "Original jpg"],
+                    value="Prefer transparent (fall back to jpg)",
+                    label="Patch image source",
+                    info="Transparent _nobg.png silhouettes interlock cleanly; "
+                         "jpgs pack as opaque rectangles",
                 )
                 scale = gr.Slider(0.05, 1.0, value=0.2, step=0.05, label="Scale")
                 padding = gr.Slider(0, 12, value=2, step=1, label="Padding (px gap)")
@@ -1038,12 +1052,16 @@ def build_ui(initial_input: str = "") -> "gr.Blocks":
                 gr.Markdown("### Layout & canvas")
                 layout = gr.Radio(
                     ["bar", "radial", "shape"], value="bar", label="Layout",
+                    info="bar auto-heights · radial is square (uses Width) · "
+                         "shape uses the mask's aspect",
                 )
                 width = gr.Number(2000, label="Width (px)", precision=0)
-                height = gr.Number(6000, label="Height (px) — radial/shape", precision=0)
                 background = gr.Radio(
-                    ["transparent", "white", "black"], value="transparent",
-                    label="Background",
+                    ["transparent", "black", "white", "custom color"],
+                    value="transparent", label="Background",
+                )
+                bg_color = gr.ColorPicker(
+                    value="#3050a0", label="Custom background colour", visible=False,
                 )
                 base_mask = gr.Image(
                     label="Base mask (shape layout): opaque/dark = fill",
@@ -1067,6 +1085,16 @@ def build_ui(initial_input: str = "") -> "gr.Blocks":
 
         scan_btn.click(do_scan, [input_box], [scan_state, root_state, scan_md])
 
+        background.change(lambda m: gr.update(visible=(m == "custom color")),
+                          background, bg_color)
+
+        # Map the friendly source choice to the two internal flags.
+        NOBG_MODES = {
+            "Prefer transparent (fall back to jpg)": (True, False),
+            "Only transparent (nobg)":               (True, True),
+            "Original jpg":                          (False, False),
+        }
+
         def do_browse(current):
             # Native folder picker; keep the current path if the user cancels.
             chosen = pick_folder(current) or current
@@ -1079,13 +1107,15 @@ def build_ui(initial_input: str = "") -> "gr.Blocks":
                          [input_box, scan_state, root_state, scan_md])
 
         def do_render(res, root, layout, sort_mode, taxon_rank, representative,
-                      exclude_noise, large_first, limit, prefer_nobg, require_nobg,
-                      blur_drop, opacity_drop, scale, padding, outline, width, height,
-                      background, base_mask, seed, progress=gr.Progress()):
+                      exclude_noise, large_first, limit, nobg_mode, blur_drop,
+                      opacity_drop, scale, padding, outline, width, background,
+                      bg_color, base_mask, seed, progress=gr.Progress()):
             if res is None:
                 res = scan_dataset(root)
                 if not res.patches:
                     return "⚠️ Scan a valid dataset folder first.", None, None
+            prefer_nobg, require_nobg = NOBG_MODES.get(nobg_mode, (True, False))
+            bg = bg_color if background == "custom color" else background
             try:
                 canvas, stats, _ = render(
                     res.patches,
@@ -1094,8 +1124,8 @@ def build_ui(initial_input: str = "") -> "gr.Blocks":
                     large_first=large_first, prefer_nobg=prefer_nobg,
                     require_nobg=require_nobg, blur_drop_pct=float(blur_drop),
                     opacity_drop_pct=float(opacity_drop), limit=int(limit or 0),
-                    width=int(width), height=int(height), scale=float(scale),
-                    padding=int(padding), background=background, outline=outline,
+                    width=int(width), scale=float(scale),
+                    padding=int(padding), background=bg, outline=outline,
                     base_mask_path=base_mask, seed=int(seed),
                     progress_cb=lambda f, d: progress(f, desc=d),
                 )
@@ -1128,9 +1158,9 @@ def build_ui(initial_input: str = "") -> "gr.Blocks":
         render_btn.click(
             do_render,
             [scan_state, root_state, layout, sort_mode, taxon_rank, representative,
-             exclude_noise, large_first, limit, prefer_nobg, require_nobg,
-             blur_drop, opacity_drop, scale, padding, outline, width, height,
-             background, base_mask, seed],
+             exclude_noise, large_first, limit, nobg_mode,
+             blur_drop, opacity_drop, scale, padding, outline, width,
+             background, bg_color, base_mask, seed],
             [result_md, preview, out_file],
         )
 
@@ -1158,8 +1188,9 @@ def main():
     ap.add_argument("--opacity-drop", type=float, default=0.0,
                     help="Drop the least-opaque N%% of patches (near-empty).")
     ap.add_argument("--limit", type=int, default=0)
-    ap.add_argument("--width", type=int, default=2000)
-    ap.add_argument("--height", type=int, default=6000)
+    ap.add_argument("--width", type=int, default=2000,
+                    help="Canvas width. Radial is square (width×width); bar/shape "
+                         "derive height automatically.")
     ap.add_argument("--scale", type=float, default=0.2)
     ap.add_argument("--padding", type=int, default=2)
     ap.add_argument("--background", default="transparent")
@@ -1191,7 +1222,7 @@ def main():
         representative=args.representative, exclude_noise=args.exclude_noise,
         large_first=True, prefer_nobg=not args.no_nobg, require_nobg=args.require_nobg,
         blur_drop_pct=args.blur_drop, opacity_drop_pct=args.opacity_drop,
-        limit=args.limit, width=args.width, height=args.height, scale=args.scale,
+        limit=args.limit, width=args.width, scale=args.scale,
         padding=args.padding, background=args.background, outline=args.outline,
         base_mask_path=args.base_mask, seed=args.seed, progress_cb=cli_progress,
     )
