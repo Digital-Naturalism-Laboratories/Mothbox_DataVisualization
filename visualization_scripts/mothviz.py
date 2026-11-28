@@ -18,7 +18,8 @@ Mothbox data layout it parses
         DEVICE_..._0_Mothbot_<model>_nobg.png ← optional transparent-background version
 
 Each shape carries: patch_path, label, order/family/genus/species,
-clusterID (float "cluster.seq"; -1 = unclustered noise), confidence_ID.
+clusterID (float "cluster.seq"; -1 = unclustered noise), confidence_ID,
+blur_score (0 sharp … 100 blurriest).
 
 Features
 --------
@@ -28,6 +29,8 @@ Features
   confidence member) for a de-duplicated overview.
 * Prefer the transparent **_nobg.png** version of each patch when available
   (optionally skip patches that don't have one).
+* Leave out blurry patches by the **blurriness score** Mothbot Process stored
+  on each detection (0 sharp … 100 blurriest).
 * Three layouts: **bar** (fills bottom-up), **radial** (spiral from centre),
   **shape** (packs inside a base mask image / silhouette).
 
@@ -66,7 +69,7 @@ from collections import Counter
 
 import numpy as np
 from PIL import Image
-from scipy.ndimage import binary_dilation, laplace
+from scipy.ndimage import binary_dilation
 
 try:
     import gradio as gr
@@ -101,10 +104,8 @@ class Patch:
     cluster:    float | None = None          # raw clusterID ("cluster.seq"); -1 = noise
     confidence: float = 0.0                   # confidence_ID (or detection score)
     taxa:       dict = field(default_factory=dict)   # rank -> name (may be missing/None)
+    blur:       float | None = None           # Process blurriness score: 0 sharp … 100 blurriest
     _size:      int | None = None             # cached header pixel area (w*h)
-    _opaque:    int | None = None             # cached opaque-pixel count (decodes alpha)
-    _focus:     float | None = None           # cached focus score (variance of Laplacian)
-    _q_key:     bool | None = None            # which prefer_nobg the quality scores are for
 
     @property
     def is_noise(self) -> bool:
@@ -140,27 +141,6 @@ class Patch:
                 self._size = 0
         return self._size
 
-    def compute_quality(self, prefer_nobg: bool) -> None:
-        """Decode the image once and cache two quality scores:
-          * _opaque — number of non-transparent pixels (near-empty patches are low)
-          * _focus  — variance of the Laplacian over the opaque region; low means
-                      out-of-focus / a blurry smudge, high means crisp detail.
-        Cached per prefer_nobg, since the nobg and jpg differ."""
-        if self._focus is not None and self._q_key == prefer_nobg:
-            return
-        self._q_key = prefer_nobg
-        try:
-            im = Image.open(self.render_path(prefer_nobg)).convert("RGBA")
-            opaque = np.asarray(im.split()[3]) > ALPHA_THRESHOLD
-            self._opaque = int(opaque.sum())
-            if self._opaque < 10:
-                self._focus = 0.0
-            else:
-                gray = np.asarray(im.convert("L"), dtype=np.float32)
-                self._focus = float(laplace(gray)[opaque].var())
-        except Exception:
-            self._opaque, self._focus = 0, 0.0
-
 
 @dataclass
 class ScanResult:
@@ -171,6 +151,7 @@ class ScanResult:
     n_noise: int
     taxa_counts: dict          # rank -> Counter of names
     source: str                # "mothbox" or "plain-folder"
+    n_blur: int = 0            # patches with a Process blurriness score
 
     def summary(self) -> str:
         if not self.patches:
@@ -189,6 +170,8 @@ class ScanResult:
                 f"**{len(self.patches):,} images** (plain folder — no Mothbox metadata)."
             )
         lines.append(f"- Transparent _nobg.png available for **{self.n_nobg:,}** of them.")
+        if self.source == "mothbox":
+            lines.append(f"- Blurriness scores (from Mothbot Process) for **{self.n_blur:,}** of them.")
         orders = self.taxa_counts.get("order")
         if orders:
             top = ", ".join(f"{k} ({v:,})" for k, v in orders.most_common(6))
@@ -240,6 +223,7 @@ def scan_dataset(root: str | Path) -> ScanResult:
                     taxa_counts[r][taxa[r]] += 1
 
             cluster = shape.get("clusterID")
+            blur = shape.get("blur_score")
             conf = shape.get("confidence_ID")
             if conf is None:
                 conf = shape.get("score", shape.get("confidence_detection", 0.0))
@@ -251,6 +235,7 @@ def scan_dataset(root: str | Path) -> ScanResult:
                 cluster=float(cluster) if cluster is not None else None,
                 confidence=float(conf) if conf is not None else 0.0,
                 taxa=taxa,
+                blur=float(blur) if isinstance(blur, (int, float)) else None,
             ))
 
     source = "mothbox"
@@ -282,6 +267,7 @@ def scan_dataset(root: str | Path) -> ScanResult:
         n_noise=n_noise,
         taxa_counts=taxa_counts,
         source=source,
+        n_blur=sum(1 for p in patches if p.blur is not None),
     )
 
 
@@ -306,38 +292,14 @@ def pick_representatives(patches: list[Patch]) -> list[Patch]:
     return list(best.values()) + singletons
 
 
-def filter_quality(
-    patches: list[Patch],
-    prefer_nobg: bool,
-    *,
-    blur_drop_pct: float = 0.0,      # drop the blurriest N% (0 = keep all)
-    opacity_drop_pct: float = 0.0,   # drop the least-opaque N% (0 = keep all)
-    progress_cb=None,
-) -> list[Patch]:
-    """Drop out-of-focus smudges and near-empty patches. Both cutoffs are
-    percentiles of the current set, so they adapt to any dataset. Scores are
-    decoded once and cached on each Patch, so re-running with a different
-    percentage is instant."""
-    if blur_drop_pct <= 0 and opacity_drop_pct <= 0:
+def filter_blur(patches: list[Patch], blur_limit: float = 100.0) -> list[Patch]:
+    """Leave out patches whose Mothbot Process blurriness score (0 sharp … 100
+    blurriest) is above *blur_limit*. The score is absolute — the same scale on
+    every night — so a limit means the same thing everywhere. Patches without a
+    score are kept; 100 keeps everything."""
+    if blur_limit >= 100:
         return patches
-
-    todo = [p for p in patches if p._focus is None or p._q_key != prefer_nobg]
-    done = 0
-    with ThreadPoolExecutor(max_workers=_workers()) as ex:      # decode is GIL-free
-        for _ in ex.map(lambda p: p.compute_quality(prefer_nobg), todo):
-            done += 1
-            if progress_cb and (done % 50 == 0 or done == len(todo)):
-                progress_cb(done / max(1, len(todo)),
-                            f"scoring quality {done:,}/{len(todo):,}")
-
-    keep = patches
-    if blur_drop_pct > 0 and keep:
-        thr = np.percentile([p._focus for p in keep], blur_drop_pct)
-        keep = [p for p in keep if p._focus >= thr]
-    if opacity_drop_pct > 0 and keep:
-        thr = np.percentile([p._opaque for p in keep], opacity_drop_pct)
-        keep = [p for p in keep if p._opaque >= thr]
-    return keep
+    return [p for p in patches if p.blur is None or p.blur <= blur_limit]
 
 
 def order_patches(
@@ -858,8 +820,7 @@ def render(
     large_first: bool = True,
     prefer_nobg: bool = True,
     require_nobg: bool = False,
-    blur_drop_pct: float = 0.0,
-    opacity_drop_pct: float = 0.0,
+    blur_limit: float = 100.0,
     limit: int = 0,
     # geometry / style
     width: int = 2000,
@@ -875,6 +836,10 @@ def render(
     (rgba_array, stats, ordered_patches_used)."""
     if require_nobg:
         patches = [p for p in patches if p.has_nobg]
+    # Before ordering, so a cluster's representative is picked among its sharp patches.
+    n_pre = len(patches)
+    patches = filter_blur(patches, blur_limit)
+    n_filtered = n_pre - len(patches)
 
     ordered = order_patches(
         patches, sort_mode=sort_mode, taxon_rank=taxon_rank,
@@ -883,15 +848,6 @@ def render(
     )
     if limit and limit > 0:
         ordered = ordered[:limit]
-
-    # Quality filter runs on the (already limited) render set, so it only ever
-    # decodes the images actually being drawn — not the whole dataset.
-    n_pre = len(ordered)
-    ordered = filter_quality(ordered, prefer_nobg,
-                             blur_drop_pct=blur_drop_pct,
-                             opacity_drop_pct=opacity_drop_pct,
-                             progress_cb=progress_cb)
-    n_filtered = n_pre - len(ordered)
     if not ordered:
         raise ValueError("No patches to render after filtering. Loosen the options.")
 
@@ -1036,15 +992,11 @@ def build_ui(initial_input: str = "") -> "gr.Blocks":
                 scale = gr.Slider(0.05, 1.0, value=0.2, step=0.05, label="Scale")
                 padding = gr.Slider(0, 12, value=2, step=1, label="Padding (px gap)")
                 outline = gr.Checkbox(False, label="Draw coloured silhouette outline")
-                gr.Markdown("**Quality filter** — 0 = keep everything")
-                blur_drop = gr.Slider(
-                    0, 60, value=0, step=5, label="Drop blurriest %",
-                    info="Removes out-of-focus smudges. Scores all images the "
-                         "first time, then re-renders are instant.",
-                )
-                opacity_drop = gr.Slider(
-                    0, 60, value=0, step=5, label="Drop least-opaque %",
-                    info="Removes near-empty patches (only a few solid pixels)",
+                blur_limit = gr.Slider(
+                    0, 100, value=100, step=1, label="Blurriness limit",
+                    info="Leaves out patches Mothbot Process scored blurrier than this "
+                         "(0 sharp … 100 blurriest; around 70–80 drops the smudges). "
+                         "100 keeps everything; patches without a score are kept.",
                 )
 
             # ── Layout & canvas ──
@@ -1107,8 +1059,8 @@ def build_ui(initial_input: str = "") -> "gr.Blocks":
                          [input_box, scan_state, root_state, scan_md])
 
         def do_render(res, root, layout, sort_mode, taxon_rank, representative,
-                      exclude_noise, large_first, limit, nobg_mode, blur_drop,
-                      opacity_drop, scale, padding, outline, width, background,
+                      exclude_noise, large_first, limit, nobg_mode, blur_limit,
+                      scale, padding, outline, width, background,
                       bg_color, base_mask, seed, progress=gr.Progress()):
             if res is None:
                 res = scan_dataset(root)
@@ -1122,8 +1074,8 @@ def build_ui(initial_input: str = "") -> "gr.Blocks":
                     layout=layout, sort_mode=sort_mode, taxon_rank=taxon_rank,
                     representative=representative, exclude_noise=exclude_noise,
                     large_first=large_first, prefer_nobg=prefer_nobg,
-                    require_nobg=require_nobg, blur_drop_pct=float(blur_drop),
-                    opacity_drop_pct=float(opacity_drop), limit=int(limit or 0),
+                    require_nobg=require_nobg, blur_limit=float(blur_limit),
+                    limit=int(limit or 0),
                     width=int(width), scale=float(scale),
                     padding=int(padding), background=bg, outline=outline,
                     base_mask_path=base_mask, seed=int(seed),
@@ -1145,7 +1097,7 @@ def build_ui(initial_input: str = "") -> "gr.Blocks":
                 preview_path = str(out_path.with_name(out_path.stem + "_preview.png"))
                 thumb.save(preview_path, "PNG")
 
-            filt = (f" · quality-filtered={stats['filtered_out']:,}"
+            filt = (f" · over blurriness limit={stats['filtered_out']:,}"
                     if stats.get("filtered_out") else "")
             full = ("  \n⚠️ Canvas filled up — raise Width/Height, lower Scale, or "
                     "lower the Limit to place more." if stats.get("skipped") else "")
@@ -1159,7 +1111,7 @@ def build_ui(initial_input: str = "") -> "gr.Blocks":
             do_render,
             [scan_state, root_state, layout, sort_mode, taxon_rank, representative,
              exclude_noise, large_first, limit, nobg_mode,
-             blur_drop, opacity_drop, scale, padding, outline, width,
+             blur_limit, scale, padding, outline, width,
              background, bg_color, base_mask, seed],
             [result_md, preview, out_file],
         )
@@ -1183,10 +1135,9 @@ def main():
     ap.add_argument("--exclude-noise", action="store_true")
     ap.add_argument("--no-nobg", action="store_true", help="Do not prefer _nobg.png.")
     ap.add_argument("--require-nobg", action="store_true")
-    ap.add_argument("--blur-drop", type=float, default=0.0,
-                    help="Drop the blurriest N%% of patches (out-of-focus smudges).")
-    ap.add_argument("--opacity-drop", type=float, default=0.0,
-                    help="Drop the least-opaque N%% of patches (near-empty).")
+    ap.add_argument("--blur-limit", type=float, default=100.0,
+                    help="Leave out patches with a Mothbot Process blurriness score above "
+                         "this (0 sharp … 100 blurriest; 100 = keep all).")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--width", type=int, default=2000,
                     help="Canvas width. Radial is square (width×width); bar/shape "
@@ -1221,8 +1172,7 @@ def main():
         layout=args.layout, sort_mode=args.sort, taxon_rank=args.taxon_rank,
         representative=args.representative, exclude_noise=args.exclude_noise,
         large_first=True, prefer_nobg=not args.no_nobg, require_nobg=args.require_nobg,
-        blur_drop_pct=args.blur_drop, opacity_drop_pct=args.opacity_drop,
-        limit=args.limit, width=args.width, scale=args.scale,
+        blur_limit=args.blur_limit, limit=args.limit, width=args.width, scale=args.scale,
         padding=args.padding, background=args.background, outline=args.outline,
         base_mask_path=args.base_mask, seed=args.seed, progress_cb=cli_progress,
     )
